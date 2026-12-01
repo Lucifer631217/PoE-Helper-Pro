@@ -71,12 +71,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
     // --- 自動更新 ---
     checkForUpdates: () => ipcRenderer.send('check-for-updates'),
+    installUpdate: () => ipcRenderer.send('install-update'),
     onUpdateAvailable: (callback) => ipcRenderer.on('update-available', (event, version) => callback(version)),
+    onUpdateNotAvailable: (callback) => ipcRenderer.on('update-not-available', (event, version) => callback(version)),
     onUpdateProgress: (callback) => ipcRenderer.on('update-download-progress', (event, percent) => callback(percent)),
     onUpdateDownloaded: (callback) => ipcRenderer.on('update-downloaded', (event, version) => callback(version)),
     onUpdateError: (callback) => ipcRenderer.on('update-error', (event, message) => callback(message)),
     offUpdateEvents: () => {
         ipcRenderer.removeAllListeners('update-available');
+        ipcRenderer.removeAllListeners('update-not-available');
         ipcRenderer.removeAllListeners('update-download-progress');
         ipcRenderer.removeAllListeners('update-downloaded');
         ipcRenderer.removeAllListeners('update-error');

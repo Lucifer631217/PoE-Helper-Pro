@@ -144,7 +144,13 @@ function registerHotkeys() {
     if (hotkeys.toggle) {
         try {
             globalShortcut.register(hotkeys.toggle, () => {
-                if (!mainWindow) return;
+                if (!mainWindow || mainWindow.isDestroyed()) return;
+                if (mainWindow.isMinimized()) {
+                    mainWindow.restore();
+                    mainWindow.setOpacity(savedOpacity);
+                    isVisible = true;
+                    return;
+                }
                 if (isVisible) {
                     mainWindow.setOpacity(0);
                     isVisible = false;
@@ -256,6 +262,14 @@ function createWindow() {
     // --- 監聽視窗移動/縮放，防抖儲存 ---
     mainWindow.on('resize', debounceSaveBounds);
     mainWindow.on('move', debounceSaveBounds);
+
+    // --- 從工作列還原時，確保視窗不是隱形狀態 ---
+    mainWindow.on('restore', () => {
+        if (!isVisible && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.setOpacity(savedOpacity);
+            isVisible = true;
+        }
+    });
 
     // --- IPC：設定透明度 ---
     ipcMain.on('set-opacity', (event, value) => {
@@ -507,62 +521,109 @@ function createWindow() {
 app.whenReady().then(() => {
     createWindow();
 
-    // 檢查更新
-    if (!isDev) {
-        autoUpdater.checkForUpdatesAndNotify();
+    // 等前端載入完成後再檢查更新，避免漏接早期事件
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.once('did-finish-load', () => {
+            setTimeout(() => triggerUpdateCheck(false), 2000);
+        });
     }
 });
 
 // --- 自動更新事件 ---
+const isPortable = Boolean(process.env.PORTABLE_EXECUTABLE_DIR);
+let isCheckingForUpdate = false;
+let isManualUpdateCheck = false;
+let isDownloadingUpdate = false;
+
+function triggerUpdateCheck(manual = false) {
+    if (isDev) {
+        if (manual && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('update-error', '開發模式不支援自動更新');
+        }
+        return;
+    }
+    if (isPortable) {
+        if (manual && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('update-error', '免安裝版不支援自動更新，請至 GitHub Releases 下載新版');
+        }
+        return;
+    }
+    if (isCheckingForUpdate || isDownloadingUpdate) {
+        return;
+    }
+    isCheckingForUpdate = true;
+    isManualUpdateCheck = manual;
+    autoUpdater.checkForUpdates().catch((err) => {
+        isCheckingForUpdate = false;
+        isDownloadingUpdate = false;
+        console.error('檢查更新失敗:', err);
+    });
+}
+
 autoUpdater.on('update-available', (info) => {
+    isCheckingForUpdate = false;
+    isManualUpdateCheck = false;
+    isDownloadingUpdate = true;
     if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('update-available', info.version);
     }
-    // 移除原本會中斷操作的 dialog，改由前端顯示
-    /*
-    dialog.showMessageBox({
-        type: 'info',
-        title: '發現新版本',
-        message: '發現新程式版本，正在背景下載更新...',
-    });
-    */
+});
+
+autoUpdater.on('update-not-available', (info) => {
+    isCheckingForUpdate = false;
+    if (isManualUpdateCheck && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('update-not-available', info?.version || app.getVersion());
+    }
+    isManualUpdateCheck = false;
 });
 
 autoUpdater.on('download-progress', (progressObj) => {
+    isDownloadingUpdate = true;
     if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('update-download-progress', progressObj.percent);
     }
 });
 
 autoUpdater.on('update-downloaded', (info) => {
+    isCheckingForUpdate = false;
+    isDownloadingUpdate = false;
+    isManualUpdateCheck = false;
     if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('update-downloaded', info.version);
     }
 
-    dialog.showMessageBox({
+    const parentWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    dialog.showMessageBox(parentWin, {
         type: 'info',
         title: '更新準備就緒',
         message: `新版本 v${info.version} 已下載完成，是否立即重新啟動應用程式以套用更新？`,
         buttons: ['立即重新啟動並安裝', '稍後']
     }).then((result) => {
         if (result.response === 0) {
-            autoUpdater.quitAndInstall();
+            autoUpdater.quitAndInstall(false, true);
         }
     });
 });
 
 autoUpdater.on('error', (err) => {
+    const shouldNotify = isManualUpdateCheck || isDownloadingUpdate;
+    isCheckingForUpdate = false;
+    isDownloadingUpdate = false;
+    isManualUpdateCheck = false;
     console.error('更新器發生錯誤:', err);
-    if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('update-error', err.message);
+    if (shouldNotify && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('update-error', err?.message || String(err));
     }
 });
 
 // 手動檢查更新
 ipcMain.on('check-for-updates', () => {
-    if (!isDev) {
-        autoUpdater.checkForUpdatesAndNotify();
-    }
+    triggerUpdateCheck(true);
+});
+
+// 立即安裝已下載的更新
+ipcMain.on('install-update', () => {
+    autoUpdater.quitAndInstall(false, true);
 });
 
 app.on('window-all-closed', () => {

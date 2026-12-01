@@ -46,7 +46,7 @@ function cn(...inputs) { return twMerge(clsx(inputs)); }
 import { CheatsheetViewer } from './CheatsheetViewer';
 
 const isElectron = !!(window.electronAPI && window.electronAPI.isElectron);
-const APP_VERSION = '1.0.2+20261128';
+const APP_VERSION = '1.0.3+20261201';
 
 // ============================================================
 // 預設攻略資料
@@ -1197,6 +1197,11 @@ const App = () => {
             toast(`發現新版本 v${version}，正在背景下載...`);
         });
 
+        window.electronAPI.onUpdateNotAvailable?.((version) => {
+            setUpdateStatus(null);
+            toast(`目前已是最新版本 (v${version})`);
+        });
+
         window.electronAPI.onUpdateProgress((percent) => {
             setUpdateStatus('downloading');
             setUpdateProgress(percent);
@@ -1393,7 +1398,14 @@ const App = () => {
                             <span className="truncate">{activeGuide.name}</span>
                             <span className="opacity-50 font-normal font-sans text-[9px] shrink-0">v{APP_VERSION}</span>
                             {updateStatus === 'downloaded' && (
-                                <span className="poe-update-badge px-1 rounded-[4px] text-[8px] animate-pulse shrink-0">UPDATE</span>
+                                <button
+                                    onClick={() => window.electronAPI?.installUpdate?.()}
+                                    style={{ WebkitAppRegion: 'no-drag' }}
+                                    title="點擊立即重新啟動並安裝更新"
+                                    className="poe-update-badge px-1 rounded-[4px] text-[8px] animate-pulse shrink-0 cursor-pointer"
+                                >
+                                    UPDATE
+                                </button>
                             )}
                         </h1>
                         <p className={cn("text-[9px] font-medium truncate flex items-center gap-1.5", textSecondary)}>
