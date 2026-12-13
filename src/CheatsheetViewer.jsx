@@ -13,7 +13,10 @@ import {
     EyeOff,
     Eye,
     ClipboardPaste,
-    ImagePlus
+    ImagePlus,
+    Pencil,
+    Eraser,
+    Undo2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
@@ -38,6 +41,68 @@ export function normalizeImages(raw) {
 
 const DEFAULT_VIEW = { scale: 1, x: 0, y: 0 };
 const clamp = (val, min, max) => Math.min(max, Math.max(min, val));
+
+const DRAW_COLORS = [
+    { id: 'red', label: '紅色', value: '#ef4444' },
+    { id: 'gold', label: '金色', value: '#facc15' },
+    { id: 'cyan', label: '青色', value: '#22d3ee' },
+    { id: 'green', label: '綠色', value: '#4ade80' },
+    { id: 'white', label: '白色', value: '#f8fafc' }
+];
+
+const BRUSH_SIZES = [
+    { id: 'sm', label: '細', width: 3 },
+    { id: 'md', label: '中', width: 6 },
+    { id: 'lg', label: '粗', width: 12 }
+];
+
+const roundCoord = (n) => Math.round(n * 10000) / 10000;
+
+function distToSegmentSq(px, py, ax, ay, bx, by) {
+    const abx = bx - ax;
+    const aby = by - ay;
+    const lenSq = abx * abx + aby * aby;
+    if (lenSq === 0) return (px - ax) ** 2 + (py - ay) ** 2;
+    const t = clamp(((px - ax) * abx + (py - ay) * aby) / lenSq, 0, 1);
+    const cx = ax + t * abx;
+    const cy = ay + t * aby;
+    return (px - cx) ** 2 + (py - cy) ** 2;
+}
+
+function strokeHitsPoint(stroke, px, py, radius, aspect) {
+    const rSq = radius * radius;
+    const pts = stroke.points;
+    if (!pts || pts.length === 0) return false;
+    if (pts.length === 1) {
+        const dx = (pts[0].x - px) * aspect;
+        const dy = pts[0].y - py;
+        return dx * dx + dy * dy <= rSq;
+    }
+    for (let i = 1; i < pts.length; i++) {
+        if (distToSegmentSq(px * aspect, py, pts[i - 1].x * aspect, pts[i - 1].y, pts[i].x * aspect, pts[i].y) <= rSq) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function buildSmoothSvgPath(points, vbW, vbH) {
+    if (!points || points.length === 0) return '';
+    if (points.length === 1) {
+        const x = points[0].x * vbW;
+        const y = points[0].y * vbH;
+        return `M ${x.toFixed(2)} ${y.toFixed(2)} L ${x.toFixed(2)} ${y.toFixed(2)}`;
+    }
+    let d = `M ${(points[0].x * vbW).toFixed(2)} ${(points[0].y * vbH).toFixed(2)}`;
+    for (let i = 1; i < points.length - 1; i++) {
+        const xc = ((points[i].x + points[i + 1].x) / 2) * vbW;
+        const yc = ((points[i].y + points[i + 1].y) / 2) * vbH;
+        d += ` Q ${(points[i].x * vbW).toFixed(2)} ${(points[i].y * vbH).toFixed(2)}, ${xc.toFixed(2)} ${yc.toFixed(2)}`;
+    }
+    const last = points[points.length - 1];
+    d += ` L ${(last.x * vbW).toFixed(2)} ${(last.y * vbH).toFixed(2)}`;
+    return d;
+}
 
 const readFileAsDataUrl = (file) => new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -78,8 +143,17 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
     const [viewsBySrc, setViewsBySrc] = useState(() => safeJsonParse(localStorage.getItem(`poe_viewer_views_${viewerId}`), {}));
     // 每張圖獨立的進度釘選點: { [src]: { xPct, yPct } }
     const [pinsBySrc, setPinsBySrc] = useState(() => safeJsonParse(localStorage.getItem(`poe_viewer_pins_${viewerId}`), {}));
+    // 每張圖獨立的塗鴉筆畫: { [src]: Array<{ id, color, width, points: Array<{ x, y }> }> }
+    const [strokesBySrc, setStrokesBySrc] = useState(() => safeJsonParse(localStorage.getItem(`poe_viewer_strokes_${viewerId}`), {}));
 
     const [pinMode, setPinMode] = useState(false);
+    const [drawMode, setDrawMode] = useState(false);
+    const [drawTool, setDrawTool] = useState('pen'); // 'pen' | 'eraser'
+    const [drawColor, setDrawColor] = useState(DRAW_COLORS[0].value);
+    const [brushSize, setBrushSize] = useState(BRUSH_SIZES[1].width);
+    const [activeStroke, setActiveStroke] = useState(null);
+    const [imgAspect, setImgAspect] = useState(1);
+
     const [isDraggingOver, setIsDraggingOver] = useState(false);
     const [renamingIdx, setRenamingIdx] = useState(null);
     const [renameDraft, setRenameDraft] = useState('');
@@ -89,6 +163,9 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
     const imgRef = useRef(null);
     const fileInputRef = useRef(null);
     const dragRef = useRef({ active: false, startX: 0, startY: 0, originX: 0, originY: 0, moved: 0 });
+    const drawRef = useRef({ active: false, erasedAny: false });
+    const activeStrokeRef = useRef(null);
+    const undoHistoryRef = useRef({}); // { [src]: Array<Stroke[]> }
     const toastTimerRef = useRef(null);
 
     const safeIdx = items.length > 0 ? Math.min(currentIdx, items.length - 1) : 0;
@@ -96,6 +173,7 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
     const currentSrc = currentItem?.src || '';
     const view = (currentSrc && viewsBySrc[currentSrc]) || DEFAULT_VIEW;
     const currentPin = (currentSrc && pinsBySrc[currentSrc]) || null;
+    const currentStrokes = (currentSrc && strokesBySrc[currentSrc]) || [];
 
     const showStatus = useCallback((msg) => {
         setStatusMsg(msg);
@@ -119,6 +197,26 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
     useEffect(() => {
         localStorage.setItem(`poe_viewer_pins_${viewerId}`, JSON.stringify(pinsBySrc));
     }, [viewerId, pinsBySrc]);
+
+    useEffect(() => {
+        try {
+            localStorage.setItem(`poe_viewer_strokes_${viewerId}`, JSON.stringify(strokesBySrc));
+        } catch {
+            // 忽略儲存空間上限錯誤
+        }
+    }, [viewerId, strokesBySrc]);
+
+    // 切換圖片時更新圖片比例
+    useEffect(() => {
+        if (imgRef.current && imgRef.current.complete && imgRef.current.naturalHeight > 0) {
+            setImgAspect(imgRef.current.naturalWidth / imgRef.current.naturalHeight);
+        } else {
+            setImgAspect(1);
+        }
+        setActiveStroke(null);
+        activeStrokeRef.current = null;
+        drawRef.current.active = false;
+    }, [currentSrc]);
 
     const saveIdx = useCallback((newIdx) => {
         setCurrentIdx(newIdx);
@@ -253,6 +351,8 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
         if (removed?.src) {
             setViewsBySrc((prev) => { const n = { ...prev }; delete n[removed.src]; return n; });
             setPinsBySrc((prev) => { const n = { ...prev }; delete n[removed.src]; return n; });
+            setStrokesBySrc((prev) => { const n = { ...prev }; delete n[removed.src]; return n; });
+            delete undoHistoryRef.current[removed.src];
         }
         if (safeIdx >= nextList.length) saveIdx(Math.max(0, nextList.length - 1));
         showStatus('已刪除圖片');
@@ -302,6 +402,54 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
         return () => window.removeEventListener('paste', onPaste);
     }, [onImagesChange, appendImageFiles]);
 
+    const toggleDrawMode = useCallback(() => {
+        setDrawMode((prev) => {
+            const next = !prev;
+            if (next) setPinMode(false);
+            return next;
+        });
+    }, []);
+
+    const pushUndoSnapshot = useCallback((src, snapshot) => {
+        if (!src) return;
+        const list = undoHistoryRef.current[src] || [];
+        list.push(snapshot);
+        if (list.length > 30) list.shift();
+        undoHistoryRef.current[src] = list;
+    }, []);
+
+    const undoStroke = useCallback(() => {
+        if (!currentSrc) return;
+        const history = undoHistoryRef.current[currentSrc];
+        if (history && history.length > 0) {
+            const previous = history.pop();
+            setStrokesBySrc((prev) => ({ ...prev, [currentSrc]: previous }));
+            showStatus('已復原塗鴉');
+            return;
+        }
+        setStrokesBySrc((prev) => {
+            const cur = prev[currentSrc] || [];
+            if (cur.length === 0) return prev;
+            return { ...prev, [currentSrc]: cur.slice(0, -1) };
+        });
+        showStatus('已復原塗鴉');
+    }, [currentSrc, showStatus]);
+
+    const clearCurrentStrokes = useCallback((e) => {
+        e?.preventDefault();
+        e?.stopPropagation();
+        if (!currentSrc) return;
+        setStrokesBySrc((prev) => {
+            const cur = prev[currentSrc] || [];
+            if (cur.length === 0) return prev;
+            pushUndoSnapshot(currentSrc, cur);
+            const next = { ...prev };
+            delete next[currentSrc];
+            return next;
+        });
+        showStatus('已清除本張圖的塗鴉');
+    }, [currentSrc, pushUndoSnapshot, showStatus]);
+
     // 鍵盤快捷操作
     useEffect(() => {
         const onKeyDown = (e) => {
@@ -309,9 +457,17 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
                 if (e.key === 'Escape') setRenamingIdx(null);
                 return;
             }
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+                if (items.length > 0) {
+                    e.preventDefault();
+                    undoStroke();
+                }
+                return;
+            }
             if (e.key === 'Escape') {
                 e.preventDefault();
-                if (pinMode) setPinMode(false);
+                if (drawMode) setDrawMode(false);
+                else if (pinMode) setPinMode(false);
                 else onClose?.();
             } else if (e.key === 'ArrowLeft') {
                 e.preventDefault();
@@ -333,7 +489,19 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
                 toggleMapReveal();
             } else if (e.key === 'p' || e.key === 'P') {
                 e.preventDefault();
-                setPinMode((v) => !v);
+                setPinMode((v) => {
+                    const next = !v;
+                    if (next) setDrawMode(false);
+                    return next;
+                });
+            } else if (e.key === 'd' || e.key === 'D') {
+                e.preventDefault();
+                toggleDrawMode();
+            } else if (e.key === 'e' || e.key === 'E') {
+                e.preventDefault();
+                setPinMode(false);
+                setDrawMode(true);
+                setDrawTool((t) => (drawMode && t === 'eraser' ? 'pen' : 'eraser'));
             } else if (e.key === 'h' || e.key === 'H') {
                 e.preventDefault();
                 toggleAutoHide();
@@ -347,7 +515,7 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
         };
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
-    }, [pinMode, onClose, prevImg, nextImg, zoomIn, zoomOut, resetView, toggleMapReveal, toggleAutoHide, items.length, saveIdx]);
+    }, [drawMode, pinMode, onClose, prevImg, nextImg, zoomIn, zoomOut, resetView, toggleMapReveal, toggleAutoHide, toggleDrawMode, undoStroke, items.length, saveIdx]);
 
     // 滾輪縮放（游標中心）或 Ctrl+滾輪換圖
     const handleWheel = (e) => {
@@ -374,8 +542,74 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
         showStatus('已標記天賦進度點（右鍵可移除）');
     };
 
+    const getNormalizedImgPoint = (e) => {
+        if (!imgRef.current) return null;
+        const rect = imgRef.current.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return null;
+        return {
+            x: roundCoord(clamp((e.clientX - rect.left) / rect.width, 0, 1)),
+            y: roundCoord(clamp((e.clientY - rect.top) / rect.height, 0, 1))
+        };
+    };
+
+    const eraseAtPoint = useCallback((pt) => {
+        if (!currentSrc || !pt) return;
+        const radius = clamp(0.022 / view.scale, 0.008, 0.045);
+        setStrokesBySrc((prev) => {
+            const cur = prev[currentSrc] || [];
+            if (cur.length === 0) return prev;
+            const remaining = cur.filter((s) => !strokeHitsPoint(s, pt.x, pt.y, radius, imgAspect));
+            if (remaining.length === cur.length) return prev;
+            if (!drawRef.current.erasedAny) {
+                pushUndoSnapshot(currentSrc, cur);
+                drawRef.current.erasedAny = true;
+            }
+            if (remaining.length === 0) {
+                const next = { ...prev };
+                delete next[currentSrc];
+                return next;
+            }
+            return { ...prev, [currentSrc]: remaining };
+        });
+    }, [currentSrc, view.scale, imgAspect, pushUndoSnapshot]);
+
     const handlePointerDown = (e) => {
-        if (e.button !== 0 || items.length === 0) return;
+        if (items.length === 0) return;
+        // 中鍵拖曳移動視角（塗鴉模式時也方便平移）
+        if (e.button === 1) {
+            e.preventDefault();
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+            dragRef.current = {
+                active: true,
+                startX: e.clientX,
+                startY: e.clientY,
+                originX: view.x,
+                originY: view.y,
+                moved: 0
+            };
+            return;
+        }
+        if (e.button !== 0) return;
+        if (drawMode && !e.shiftKey) {
+            const pt = getNormalizedImgPoint(e);
+            if (!pt) return;
+            e.preventDefault();
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+            drawRef.current = { active: true, erasedAny: false };
+            if (drawTool === 'eraser') {
+                eraseAtPoint(pt);
+            } else {
+                const stroke = {
+                    id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                    color: drawColor,
+                    width: brushSize,
+                    points: [pt]
+                };
+                activeStrokeRef.current = stroke;
+                setActiveStroke(stroke);
+            }
+            return;
+        }
         if (e.shiftKey || pinMode) {
             e.preventDefault();
             placePinAtEvent(e);
@@ -393,6 +627,24 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
     };
 
     const handlePointerMove = (e) => {
+        if (drawRef.current.active) {
+            const pt = getNormalizedImgPoint(e);
+            if (!pt) return;
+            if (drawTool === 'eraser') {
+                eraseAtPoint(pt);
+            } else {
+                const prev = activeStrokeRef.current;
+                if (!prev) return;
+                const last = prev.points[prev.points.length - 1];
+                const dx = (pt.x - last.x) * imgAspect;
+                const dy = pt.y - last.y;
+                if (dx * dx + dy * dy < 0.000004) return;
+                const next = { ...prev, points: [...prev.points, pt] };
+                activeStrokeRef.current = next;
+                setActiveStroke(next);
+            }
+            return;
+        }
         if (!dragRef.current.active) return;
         const dx = e.clientX - dragRef.current.startX;
         const dy = e.clientY - dragRef.current.startY;
@@ -405,11 +657,26 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
     };
 
     const handlePointerUp = () => {
+        if (drawRef.current.active) {
+            drawRef.current.active = false;
+            drawRef.current.erasedAny = false;
+            const finalized = activeStrokeRef.current;
+            if (finalized && currentSrc) {
+                activeStrokeRef.current = null;
+                setActiveStroke(null);
+                setStrokesBySrc((prev) => {
+                    const cur = prev[currentSrc] || [];
+                    pushUndoSnapshot(currentSrc, cur);
+                    return { ...prev, [currentSrc]: [...cur, finalized] };
+                });
+            }
+            return;
+        }
         dragRef.current.active = false;
     };
 
     const handleDoubleClick = (e) => {
-        if (items.length === 0 || pinMode || e.shiftKey) return;
+        if (items.length === 0 || pinMode || drawMode || e.shiftKey) return;
         if (Math.abs(view.scale - 1) < 0.08) {
             zoomAtPoint(2.5 / view.scale, e.clientX, e.clientY);
         } else {
@@ -501,7 +768,13 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
                                 </div>
 
                                 <button
-                                    onClick={() => setPinMode((v) => !v)}
+                                    onClick={() => {
+                                        setPinMode((v) => {
+                                            const next = !v;
+                                            if (next) setDrawMode(false);
+                                            return next;
+                                        });
+                                    }}
                                     className={`poe-viewer-btn flex items-center gap-1 text-[10px] px-1.5 py-0.5 shrink-0 ${pinMode ? 'poe-viewer-btn-active' : ''}`}
                                     title="點擊天賦樹標記目前點到的位置（亦可 Shift+左鍵直接標記，快捷鍵 P）"
                                     aria-pressed={pinMode}
@@ -517,6 +790,26 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
                                         title="清除本張圖的進度釘選"
                                     >
                                         清釘選
+                                    </button>
+                                )}
+
+                                <button
+                                    onClick={toggleDrawMode}
+                                    className={`poe-viewer-btn flex items-center gap-1 text-[10px] px-1.5 py-0.5 shrink-0 ${drawMode ? 'poe-viewer-btn-active' : ''}`}
+                                    title="在圖片上自由塗鴉標記（快捷鍵 D）"
+                                    aria-pressed={drawMode}
+                                >
+                                    <Pencil size={11} />
+                                    <span>{drawMode ? '塗鴉中' : '塗鴉'}</span>
+                                </button>
+
+                                {currentStrokes.length > 0 && !drawMode && (
+                                    <button
+                                        onClick={clearCurrentStrokes}
+                                        className="poe-viewer-btn text-[10px] px-1.5 py-0.5 shrink-0"
+                                        title="清除本張圖的塗鴉"
+                                    >
+                                        清塗鴉
                                     </button>
                                 )}
 
@@ -637,7 +930,99 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
                             </button>
                         )}
                         <span className="poe-viewer-hint text-[9px] ml-auto pl-2 hidden sm:inline shrink-0">
-                            Ctrl+V 貼上截圖 · Shift+點擊標記 · 雙擊放大
+                            Ctrl+V 貼上截圖 · D 塗鴉 · Shift+點擊釘選 · 雙擊放大
+                        </span>
+                    </div>
+                )}
+
+                {/* 塗鴉工具列 */}
+                {drawMode && items.length > 0 && (
+                    <div className="poe-viewer-tabs flex items-center gap-2 px-2.5 py-1 border-b overflow-x-auto no-scrollbar">
+                        <div className="flex items-center gap-1 shrink-0">
+                            <button
+                                onClick={() => setDrawTool('pen')}
+                                className={`poe-viewer-btn flex items-center gap-1 text-[10px] px-1.5 py-0.5 ${drawTool === 'pen' ? 'poe-viewer-btn-active' : ''}`}
+                                title="畫筆"
+                            >
+                                <Pencil size={11} />
+                                <span>畫筆</span>
+                            </button>
+                            <button
+                                onClick={() => setDrawTool('eraser')}
+                                className={`poe-viewer-btn flex items-center gap-1 text-[10px] px-1.5 py-0.5 ${drawTool === 'eraser' ? 'poe-viewer-btn-active' : ''}`}
+                                title="橡皮擦（滑過筆畫即可擦除，快捷鍵 E）"
+                            >
+                                <Eraser size={11} />
+                                <span>橡皮擦</span>
+                            </button>
+                        </div>
+
+                        <div className="h-3.5 w-px bg-white/15 shrink-0" />
+
+                        {/* 畫筆顏色 */}
+                        <div className="flex items-center gap-1.5 shrink-0">
+                            {DRAW_COLORS.map((c) => {
+                                const selected = drawTool === 'pen' && drawColor === c.value;
+                                return (
+                                    <button
+                                        key={c.id}
+                                        onClick={() => {
+                                            setDrawTool('pen');
+                                            setDrawColor(c.value);
+                                        }}
+                                        className={`w-3.5 h-3.5 rounded-full transition-transform ${selected ? 'scale-125 ring-2 ring-white/90' : 'opacity-80 hover:opacity-100'}`}
+                                        style={{ backgroundColor: c.value }}
+                                        title={c.label}
+                                        aria-label={c.label}
+                                    />
+                                );
+                            })}
+                        </div>
+
+                        <div className="h-3.5 w-px bg-white/15 shrink-0" />
+
+                        {/* 筆畫粗細 */}
+                        <div className="flex items-center gap-1 shrink-0">
+                            {BRUSH_SIZES.map((s) => (
+                                <button
+                                    key={s.id}
+                                    onClick={() => {
+                                        setDrawTool('pen');
+                                        setBrushSize(s.width);
+                                    }}
+                                    className={`poe-viewer-btn text-[10px] px-1.5 py-0.5 ${drawTool === 'pen' && brushSize === s.width ? 'poe-viewer-btn-active' : ''}`}
+                                    title={`筆畫粗細：${s.label}`}
+                                >
+                                    {s.label}
+                                </button>
+                            ))}
+                        </div>
+
+                        <div className="h-3.5 w-px bg-white/15 shrink-0" />
+
+                        <div className="flex items-center gap-1 shrink-0">
+                            <button
+                                onClick={undoStroke}
+                                disabled={currentStrokes.length === 0 && !(undoHistoryRef.current[currentSrc]?.length > 0)}
+                                className="poe-viewer-btn flex items-center gap-1 text-[10px] px-1.5 py-0.5 disabled:opacity-35"
+                                title="復原上一步 (Ctrl+Z)"
+                            >
+                                <Undo2 size={11} />
+                                <span>復原</span>
+                            </button>
+                            <button
+                                onClick={clearCurrentStrokes}
+                                disabled={currentStrokes.length === 0}
+                                className="poe-viewer-btn flex items-center gap-1 text-[10px] px-1.5 py-0.5 disabled:opacity-35"
+                                title="清除本張圖的所有塗鴉"
+                            >
+                                <Trash2 size={11} />
+                                <span>清除</span>
+                            </button>
+                        </div>
+
+                        <span className="poe-viewer-hint text-[9px] ml-auto pl-2 hidden sm:inline shrink-0">
+                            中鍵拖曳移動 · Esc 完成塗鴉
                         </span>
                     </div>
                 )}
@@ -652,7 +1037,7 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
                 onPointerUp={handlePointerUp}
                 onPointerCancel={handlePointerUp}
                 onDoubleClick={handleDoubleClick}
-                className={`poe-viewer-stage flex-1 relative overflow-hidden flex items-center justify-center ${pinMode ? 'cursor-crosshair' : items.length > 0 ? 'cursor-grab active:cursor-grabbing' : ''}`}
+                className={`poe-viewer-stage flex-1 relative overflow-hidden flex items-center justify-center ${(pinMode || drawMode) ? 'cursor-crosshair' : items.length > 0 ? 'cursor-grab active:cursor-grabbing' : ''}`}
                 style={{ WebkitAppRegion: 'no-drag' }}
             >
                 {items.length === 0 ? (
@@ -689,8 +1074,49 @@ export const CheatsheetViewer = ({ viewerId: propViewerId, images, onImagesChang
                             src={currentSrc}
                             alt={currentItem?.name || 'PoE Helper'}
                             draggable={false}
+                            onLoad={(e) => {
+                                const img = e.currentTarget;
+                                if (img.naturalHeight > 0) {
+                                    setImgAspect(img.naturalWidth / img.naturalHeight);
+                                }
+                            }}
                             className={`max-w-[96vw] max-h-[86vh] object-contain pointer-events-none select-none ${mapReveal ? 'poe-map-reveal' : ''}`}
                         />
+                        {(currentStrokes.length > 0 || activeStroke) && (
+                            <svg
+                                viewBox={`0 0 ${(1000 * imgAspect).toFixed(2)} 1000`}
+                                preserveAspectRatio="none"
+                                className="absolute inset-0 w-full h-full pointer-events-none"
+                            >
+                                {[...currentStrokes, ...(activeStroke ? [activeStroke] : [])].map((stroke) => {
+                                    const vbW = 1000 * imgAspect;
+                                    const vbH = 1000;
+                                    if (!stroke.points || stroke.points.length === 0) return null;
+                                    if (stroke.points.length === 1) {
+                                        return (
+                                            <circle
+                                                key={stroke.id}
+                                                cx={stroke.points[0].x * vbW}
+                                                cy={stroke.points[0].y * vbH}
+                                                r={stroke.width / 2}
+                                                fill={stroke.color}
+                                            />
+                                        );
+                                    }
+                                    return (
+                                        <path
+                                            key={stroke.id}
+                                            d={buildSmoothSvgPath(stroke.points, vbW, vbH)}
+                                            stroke={stroke.color}
+                                            strokeWidth={stroke.width}
+                                            strokeLinecap="round"
+                                            strokeLinejoin="round"
+                                            fill="none"
+                                        />
+                                    );
+                                })}
+                            </svg>
+                        )}
                         {currentPin && (
                             <div
                                 onContextMenu={clearCurrentPin}
