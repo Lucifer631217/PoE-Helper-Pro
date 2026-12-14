@@ -46,7 +46,7 @@ function cn(...inputs) { return twMerge(clsx(inputs)); }
 import { CheatsheetViewer } from './CheatsheetViewer';
 
 const isElectron = !!(window.electronAPI && window.electronAPI.isElectron);
-const APP_VERSION = '1.0.7';
+const APP_VERSION = '1.0.8';
 
 // ============================================================
 // 預設攻略資料
